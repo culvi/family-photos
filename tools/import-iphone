@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# One-time import of the whole iPhone library from iCloud. See import_iphone.py.
+# Never deletes from iCloud, never overwrites a library file. Sign in first: pull-iphone.sh --list
+#
+#   import-iphone fetch          download everything, then each album in $WORK/albums.txt (resumable)
+#   import-iphone plan           decide where each file goes; writes plan.csv, changes nothing
+#   import-iphone apply [N]      file the first N (or all) planned items, tag photos, scan Immich
+#   import-iphone undo           move everything imported to a holding folder
+set -euo pipefail
+TOOLS="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
+REPO="${REPO:-$HOME/docker/photos-viewer}"
+MEDIA=/mnt/Media-Storage
+STAGE="$MEDIA/Inbox/iphone-import"
+WORK="$HOME/photo-import"; CONF="$HOME/.icloudpd"
+mkdir -p "$STAGE/all" "$STAGE/albums" "$WORK"
+exec 9>"$WORK/lock"; flock -n 9 || { echo "Already running."; exit 1; }
+log() { echo "$(date '+%F %T') $*" | tee -a "$WORK/import.log"; }
+exif() { docker run --rm -v "$MEDIA:$MEDIA" -v "$WORK:$WORK" alpine:3.20 sh -c "apk add -q exiftool >/dev/null && $1"; }
+
+pull() {   # pull <dir> <icloudpd options...>
+  local dir="$1" out="$WORK/icloudpd.log" try; shift; mkdir -p "$dir"
+  for try in $(seq 20); do
+    docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$dir:/data" -v "$CONF:/cookies" \
+      icloudpd/icloudpd:latest icloudpd --directory /data --cookie-directory /cookies \
+      --username "$(cat "$CONF/username")" --log-level info --no-progress-bar --skip-screenshots \
+      "$@" >"$out" 2>&1 </dev/null || true
+    if grep -q "All photos" "$out" && ! grep -q " ERROR " "$out"; then return 0; fi
+    if grep -qiE "password|two-factor|2fa|authentication required" "$out"; then
+      log "STOPPED: iCloud needs a new sign-in"; return 1; fi
+    log "download interrupted ($try/20): $(tail -1 "$out")"; sleep 120
+  done
+  log "STOPPED: download kept failing"; return 1
+}
+
+case "${1:-}" in
+  fetch)
+    rm -f "$WORK/fetched"
+    log "downloading the whole library"
+    pull "$STAGE/all" --folder-structure "{:%Y/%m}"
+    while IFS= read -r album; do
+      [ -n "$album" ] || continue
+      log "downloading album $album"
+      pull "$STAGE/albums/${album//\//-}" --album "$album" --folder-structure none
+    done < "$WORK/albums.txt"
+    touch "$WORK/fetched"
+    log "download finished: $(find "$STAGE/all" -type f | wc -l) files" ;;
+  plan)
+    [ -e "$WORK/fetched" ] || { echo "The download has not finished."; exit 1; }
+    exif "exiftool -q -r -json -DateTimeOriginal -CreationDate -Model -ImageWidth -ImageHeight -UserComment -ContentIdentifier -MediaGroupUUID -Author '$STAGE' > '$WORK/exif.json'" || true
+    docker exec -i immich_postgres psql -U postgres -d immich -v ON_ERROR_STOP=1 -c "COPY (
+      SELECT a.\"originalPath\" AS path, to_char(a.\"localDateTime\" AT TIME ZONE 'UTC','YYYY-MM-DD HH24:MI:SS') AS taken,
+             e.model, e.\"exifImageWidth\" AS width, e.\"exifImageHeight\" AS height, e.\"fileSizeInByte\" AS size
+      FROM asset a JOIN asset_exif e ON e.\"assetId\"=a.id
+      WHERE a.\"libraryId\" IS NOT NULL AND a.\"deletedAt\" IS NULL) TO STDOUT WITH CSV HEADER" > "$WORK/library.csv"
+    log "library has $(($(wc -l < "$WORK/library.csv") - 1)) files"
+    python3 "$TOOLS/import_iphone.py" plan "$STAGE" "$WORK/exif.json" "$WORK/library.csv" "$WORK/plan.csv" | tee -a "$WORK/import.log" ;;
+  apply)
+    man="$WORK/manifest.csv"; before=0
+    [ -e "$man" ] && before=$(python3 -c 'import csv,sys; print(sum(1 for _ in csv.DictReader(open(sys.argv[1],newline=""))))' "$man")
+    python3 "$TOOLS/import_iphone.py" apply "$WORK/plan.csv" "$man" ${2:+--limit "$2"} | tee -a "$WORK/import.log"
+    n=$(python3 "$TOOLS/import_iphone.py" tags "$man" "$WORK/tags.txt" "$before")
+    if [ "$n" -gt 0 ]; then
+      exif "exiftool -q -q -@ '$WORK/tags.txt' -common_args -overwrite_original_in_place -P '-EXIF:Copyright=© Will Neville' '-XMP-dc:Rights=© Will Neville' '-EXIF:Artist=Will Neville' '-XMP-dc:Creator=Will Neville'" \
+        || log "some photos could not be tagged; the files themselves are fine"
+    fi
+    set -a; . "$REPO/.env"; set +a
+    for lib in $(docker exec -i immich_postgres psql -U postgres -d immich -At -c 'SELECT id FROM library WHERE "deletedAt" IS NULL;'); do
+      curl -s -o /dev/null -w "Immich scan: %{http_code}\n" -X POST "$IMMICH_URL/api/libraries/$lib/scan" -H "x-api-key: $(cat "$HOME/.immich-admin-key")"
+    done ;;
+  undo) python3 "$TOOLS/import_iphone.py" undo "$WORK/manifest.csv" "$MEDIA/Inbox/iphone-import-undone" | tee -a "$WORK/import.log" ;;
+  *) sed -n '2,10p' "$0"; exit 1 ;;
+esac
